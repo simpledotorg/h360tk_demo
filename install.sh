@@ -26,7 +26,7 @@ REQUIRED_PORTS="3000 5050 8080 8090 2022 2121"
 DASHBOARD_PATH="/d/heart360demo/heart-360-global-dashboard"
 
 # Filled in by detect_platform / size_vm
-PLATFORM=""; ARCH=""; APPLE_SILICON=0; MACOS_MAJOR=0; MACOS_VER=""; DISTRO=""
+PLATFORM=""; ARCH=""; APPLE_SILICON=0; TRANSLATED=0; MACOS_MAJOR=0; MACOS_VER=""; DISTRO=""
 VM_CPU=2; VM_MEM=4; VM_DISK=60; COLIMA_MODE=""
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -128,9 +128,20 @@ detect_platform() {
       PLATFORM="macos"
       MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo 0)"
       MACOS_MAJOR="$(printf '%s' "$MACOS_VER" | cut -d. -f1)"
-      case "$ARCH" in arm64) APPLE_SILICON=1 ;; *) APPLE_SILICON=0 ;; esac
+      # Ask the hardware, not uname: a terminal opened "using Rosetta" makes
+      # uname -m report x86_64 even on an Apple Silicon Mac.
+      if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+        APPLE_SILICON=1
+      else
+        case "$ARCH" in arm64) APPLE_SILICON=1 ;; *) APPLE_SILICON=0 ;; esac
+      fi
+      TRANSLATED="$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)"
       if [ "$APPLE_SILICON" = "1" ]; then
-        info "macOS ${MACOS_VER} - Apple Silicon (${ARCH})"
+        info "macOS ${MACOS_VER} - Apple Silicon"
+        if [ "$TRANSLATED" = "1" ] || [ "$ARCH" = "x86_64" ]; then
+          warn "This terminal is running under Rosetta (uname says ${ARCH})."
+          warn "Using the real Apple Silicon setup anyway."
+        fi
       else
         info "macOS ${MACOS_VER} - Intel (${ARCH})"
       fi
@@ -250,20 +261,21 @@ ensure_xcode_clt() {
     ok "Xcode command line tools present"
     return 0
   fi
-  info "Installing Xcode command line tools (a dialog will appear - click Install)"
+  info "Xcode command line tools are missing - a dialog will appear, click Install"
+  info "(if you dismiss it, the installer switches to Docker Desktop instead)"
   if [ "$DRY_RUN" = "1" ]; then
     printf '      %s$ xcode-select --install%s\n' "$C_DIM" "$C_RESET"
     return 0
   fi
   xcode-select --install >>"$LOG_FILE" 2>&1 || true
-  local waited=0
-  printf '      Waiting for the command line tools to finish installing'
-  while [ "$waited" -lt 900 ]; do
+  local waited=0 limit="${H360TK_CLT_TIMEOUT:-600}"
+  printf '      Waiting up to %s minutes for the command line tools' "$((limit/60))"
+  while [ "$waited" -lt "$limit" ]; do
     if xcode-select -p >/dev/null 2>&1; then printf '\n'; ok "Xcode command line tools installed"; return 0; fi
     printf '.'; sleep 10; waited=$((waited+10))
   done
   printf '\n'
-  warn "Xcode command line tools did not install"
+  warn "Xcode command line tools were not installed in time"
   return 1
 }
 
@@ -428,9 +440,15 @@ install_docker_desktop() {
 
   info "macOS will now ask for your password to install Docker Desktop"
   printf '\n'
+  # Authenticate once, on its own, so the password is never echoed.
+  if ( : </dev/tty ) 2>/dev/null; then
+    sudo -v </dev/tty || { rm -f "$dmg"; die "Password was not accepted."; }
+  else
+    sudo -v || { rm -f "$dmg"; die "Password was not accepted."; }
+  fi
   sudo hdiutil attach "$dmg" -nobrowse -quiet \
     || { rm -f "$dmg"; die "Could not open the Docker Desktop installer image."; }
-  if ! sudo "${DMG_VOL}/Docker.app/Contents/MacOS/install" --accept-license --user="$(whoami)" 2>&1 | tee -a "$LOG_FILE"; then
+  if ! sudo "${DMG_VOL}/Docker.app/Contents/MacOS/install" --accept-license --user="$(whoami)" >>"$LOG_FILE" 2>&1; then
     sudo hdiutil detach "$DMG_VOL" -quiet 2>/dev/null || true
     rm -f "$dmg"
     die "Docker Desktop installation did not complete."
