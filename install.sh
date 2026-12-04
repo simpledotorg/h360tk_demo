@@ -43,7 +43,17 @@ step()  { STEP_NUM=$((STEP_NUM+1)); printf '\n%s[%d/%d]%s %s%s%s\n' "$C_BLUE" "$
 info()  { printf '      %s\n' "$*"; log "INFO: $*"; }
 ok()    { printf '      %s+%s %s\n' "$C_GREEN" "$C_RESET" "$*"; log "OK: $*"; }
 warn()  { printf '      %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; log "WARN: $*"; }
-die()   { printf '\n%s  FAILED: %s%s\n\n      Log file: %s\n\n' "$C_RED" "$*" "$C_RESET" "$LOG_FILE" >&2; log "FATAL: $*"; exit 1; }
+die() {
+  printf '\n%s  FAILED: %s%s\n' "$C_RED" "$*" "$C_RESET" >&2
+  log "FATAL: $*"
+  if [ -s "$LOG_FILE" ]; then
+    printf '\n  %s--- last lines of the log -------------------------------%s\n' "$C_DIM" "$C_RESET" >&2
+    tail -15 "$LOG_FILE" | sed 's/^/  /' >&2
+    printf '  %s---------------------------------------------------------%s\n' "$C_DIM" "$C_RESET" >&2
+  fi
+  printf '\n      Full log: %s\n\n' "$LOG_FILE" >&2
+  exit 1
+}
 
 run() {
   log "RUN: $*"
@@ -370,9 +380,27 @@ install_docker_desktop() {
   fi
   info "Intel Mac detected - installing Docker Desktop"
   info "(Colima has no prebuilt Intel build for macOS ${MACOS_VER})"
-  info "You may be asked for your Mac password"
-  run_tty brew install --cask docker-desktop \
-    || die "Docker Desktop could not be installed. See ${LOG_FILE}"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ brew install --cask docker-desktop%s\n' "$C_DIM" "$C_RESET"
+  else
+    info "Refreshing Homebrew first"
+    brew update >>"$LOG_FILE" 2>&1 || warn "brew update had problems; continuing"
+    info "Installing Docker Desktop - macOS will ask for your password"
+    printf '\n'
+    # Deliberately NOT redirected: the password prompt must be visible.
+    if brew install --cask docker-desktop 2>&1 | tee -a "$LOG_FILE"; then
+      :
+    elif brew install --cask docker 2>&1 | tee -a "$LOG_FILE"; then
+      :
+    else
+      warn "Homebrew could not install Docker Desktop."
+      warn "Download it by hand instead:"
+      warn "  https://desktop.docker.com/mac/main/amd64/Docker.dmg"
+      warn "Open the .dmg, drag Docker to Applications, start it, then re-run this installer."
+      die "Docker Desktop could not be installed."
+    fi
+    printf '\n'
+  fi
   start_docker_desktop || die "Docker Desktop installed but would not start. Open it from Applications, then re-run."
   ok "Docker Desktop is running"
 }
