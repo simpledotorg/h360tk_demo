@@ -244,6 +244,29 @@ ensure_rosetta() {
   fi
 }
 
+# Homebrew cannot install anything without Xcode command line tools.
+ensure_xcode_clt() {
+  if xcode-select -p >/dev/null 2>&1; then
+    ok "Xcode command line tools present"
+    return 0
+  fi
+  info "Installing Xcode command line tools (a dialog will appear - click Install)"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ xcode-select --install%s\n' "$C_DIM" "$C_RESET"
+    return 0
+  fi
+  xcode-select --install >>"$LOG_FILE" 2>&1 || true
+  local waited=0
+  printf '      Waiting for the command line tools to finish installing'
+  while [ "$waited" -lt 900 ]; do
+    if xcode-select -p >/dev/null 2>&1; then printf '\n'; ok "Xcode command line tools installed"; return 0; fi
+    printf '.'; sleep 10; waited=$((waited+10))
+  done
+  printf '\n'
+  warn "Xcode command line tools did not install"
+  return 1
+}
+
 install_homebrew() {
   if command -v brew >/dev/null 2>&1; then ok "Homebrew already installed"; return 0; fi
   # Homebrew may be installed but not on PATH yet (common on a fresh Mac).
@@ -258,18 +281,19 @@ install_homebrew() {
   fi
   if [ -t 0 ]; then
     /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
-      || die "Homebrew installation failed."
+      || return 1
   elif ( : </dev/tty ) 2>/dev/null; then
     # Piped into bash, so stdin is the script itself: take the password from the terminal.
     /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty \
-      || die "Homebrew installation failed."
+      || return 1
   else
-    die "Homebrew is needed but there is no terminal to ask for your password. Install Homebrew from https://brew.sh then run this again."
+    warn "No terminal available to install Homebrew"
+    return 1
   fi
   for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
     [ -x "$p" ] && eval "$("$p" shellenv)" && break
   done
-  command -v brew >/dev/null 2>&1 || die "Homebrew installed but not found on PATH. Open a new terminal and re-run."
+  command -v brew >/dev/null 2>&1 || return 1
   ok "Homebrew ready"
 }
 
@@ -306,17 +330,19 @@ start_colima() {
     COLIMA_MODE="x86_64 emulation (slower, works on macOS 11-12)"
     info "Starting Colima with ${COLIMA_MODE}"
     run colima start --arch x86_64 --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
-      || die "Colima could not start. See ${LOG_FILE}"
+      || return 1
   else
     COLIMA_MODE="native Intel"
     info "Starting Colima (${COLIMA_MODE})"
     run colima start --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
-      || die "Colima could not start. See ${LOG_FILE}"
+      || return 1
   fi
 }
 
 # H360TK_DOCKER_APP exists so the test suite can point this elsewhere.
 DOCKER_APP="${H360TK_DOCKER_APP:-/Applications/Docker.app}"
+# H360TK_DMG_VOL exists only so the test suite can redirect the mounted volume.
+DMG_VOL="${H360TK_DMG_VOL:-/Volumes/Docker}"
 docker_desktop_installed() { [ -d "$DOCKER_APP" ]; }
 
 start_docker_desktop() {
@@ -362,8 +388,10 @@ brew_install_missing() {
       warn "brew reported a problem installing ${pkg} - checking if it works anyway"
     fi
   done
-  command -v colima >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ] || die "Colima could not be installed. See ${LOG_FILE}"
-  command -v docker >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ] || die "The 'docker' command is still missing. See ${LOG_FILE}"
+  if [ "$DRY_RUN" != "1" ]; then
+    command -v colima >/dev/null 2>&1 || return 1
+    command -v docker >/dev/null 2>&1 || return 1
+  fi
   ok "Container tools ready"
 }
 
@@ -371,51 +399,75 @@ brew_install_missing() {
 # installing them would compile from source and fail. Docker Desktop ships a
 # ready-made Intel build instead.
 install_docker_desktop() {
+  local url dmg
   if [ "${MACOS_MAJOR:-0}" -lt 14 ] 2>/dev/null; then
-    printf '\n'
-    warn "On an Intel Mac, this installer needs macOS 14 or newer."
-    warn "Your macOS ${MACOS_VER} needs Docker Desktop installed by hand:"
-    warn "  https://docs.docker.com/desktop/setup/install/mac-install/"
-    die "Install Docker Desktop, start it, then run this installer again."
+    warn "Docker Desktop needs macOS 14 or newer; this Mac runs ${MACOS_VER}."
+    warn "Install an older Docker Desktop by hand, then re-run:"
+    warn "  https://docs.docker.com/desktop/release-notes/"
+    die "Unsupported macOS version for an automatic Docker Desktop install."
   fi
-  info "Intel Mac detected - installing Docker Desktop"
-  info "(Colima has no prebuilt Intel build for macOS ${MACOS_VER})"
-  if [ "$DRY_RUN" = "1" ]; then
-    printf '      %s$ brew install --cask docker-desktop%s\n' "$C_DIM" "$C_RESET"
+
+  if [ "$APPLE_SILICON" = "1" ]; then
+    url="https://desktop.docker.com/mac/main/arm64/Docker.dmg"
   else
-    info "Refreshing Homebrew first"
-    brew update >>"$LOG_FILE" 2>&1 || warn "brew update had problems; continuing"
-    info "Installing Docker Desktop - macOS will ask for your password"
-    printf '\n'
-    # Deliberately NOT redirected: the password prompt must be visible.
-    if brew install --cask docker-desktop 2>&1 | tee -a "$LOG_FILE"; then
-      :
-    elif brew install --cask docker 2>&1 | tee -a "$LOG_FILE"; then
-      :
-    else
-      warn "Homebrew could not install Docker Desktop."
-      warn "Download it by hand instead:"
-      warn "  https://desktop.docker.com/mac/main/amd64/Docker.dmg"
-      warn "Open the .dmg, drag Docker to Applications, start it, then re-run this installer."
-      die "Docker Desktop could not be installed."
-    fi
-    printf '\n'
+    url="https://desktop.docker.com/mac/main/amd64/Docker.dmg"
   fi
-  start_docker_desktop || die "Docker Desktop installed but would not start. Open it from Applications, then re-run."
+  dmg="${TMPDIR:-/tmp}/H360TK-Docker.dmg"
+
+  info "Installing Docker Desktop directly from Docker"
+  info "(this avoids needing Homebrew or Xcode command line tools)"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ curl -fL %s -o %s%s\n' "$C_DIM" "$url" "$dmg" "$C_RESET"
+    printf '      %s$ sudo hdiutil attach %s%s\n' "$C_DIM" "$dmg" "$C_RESET"
+    printf '      %s$ sudo "${DMG_VOL}/Docker.app/Contents/MacOS/install" --accept-license%s\n' "$C_DIM" "$C_RESET"
+    return 0
+  fi
+
+  info "Downloading Docker Desktop (about 1.5 GB) - please wait"
+  curl -fL --progress-bar "$url" -o "$dmg" || die "Could not download Docker Desktop from ${url}"
+
+  info "macOS will now ask for your password to install Docker Desktop"
+  printf '\n'
+  sudo hdiutil attach "$dmg" -nobrowse -quiet \
+    || { rm -f "$dmg"; die "Could not open the Docker Desktop installer image."; }
+  if ! sudo "${DMG_VOL}/Docker.app/Contents/MacOS/install" --accept-license --user="$(whoami)" 2>&1 | tee -a "$LOG_FILE"; then
+    sudo hdiutil detach "$DMG_VOL" -quiet 2>/dev/null || true
+    rm -f "$dmg"
+    die "Docker Desktop installation did not complete."
+  fi
+  sudo hdiutil detach "$DMG_VOL" -quiet 2>/dev/null || true
+  rm -f "$dmg"
+  printf '\n'
+  ok "Docker Desktop installed"
+
+  start_docker_desktop || die "Docker Desktop installed but would not start. Open it from Applications, then re-run this installer."
   ok "Docker Desktop is running"
 }
 
+# Colima is free and light, but needs Homebrew + Xcode tools. If any of that is
+# missing or fails, Docker Desktop's .dmg needs nothing but curl and sudo.
+try_colima_route() {
+  ensure_xcode_clt   || { warn "Xcode command line tools unavailable"; return 1; }
+  install_homebrew   || { warn "Homebrew unavailable"; return 1; }
+  ensure_rosetta
+  brew_install_missing || { warn "Could not install Colima via Homebrew"; return 1; }
+  docker compose version >/dev/null 2>&1 || link_compose_plugin
+  start_colima || { warn "Colima would not start"; return 1; }
+  return 0
+}
+
 install_runtime_macos() {
-  install_homebrew
   if [ "$APPLE_SILICON" = "1" ]; then
-    ensure_rosetta
-    brew_install_missing
-    docker compose version >/dev/null 2>&1 || link_compose_plugin
-    start_colima
-    ok "Container runtime is running"
+    info "Apple Silicon - setting up Colima (free, no licence needed)"
+    if try_colima_route; then
+      ok "Container runtime is running"
+      return 0
+    fi
+    warn "Colima could not be set up - using Docker Desktop instead"
   else
-    install_docker_desktop
+    info "Intel Mac - Colima has no prebuilt Intel build for macOS ${MACOS_VER}"
   fi
+  install_docker_desktop
 }
 
 install_runtime_linux() {
