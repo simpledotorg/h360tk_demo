@@ -23,7 +23,7 @@ READY_TIMEOUT=900
 
 GRAFANA_PORT=3000
 REQUIRED_PORTS="3000 5050 8080 8090 2022 2121"
-DASHBOARD_PATH="/d/heart360demo/heart-360-global-dashboard"
+DASHBOARD_PATH="/d/heart360_showcase/hypertension-and-diabetes-program"
 
 # Filled in by detect_platform / size_vm
 PLATFORM=""; ARCH=""; APPLE_SILICON=0; TRANSLATED=0; MACOS_MAJOR=0; MACOS_VER=""; DISTRO=""
@@ -357,6 +357,33 @@ DOCKER_APP="${H360TK_DOCKER_APP:-/Applications/Docker.app}"
 DMG_VOL="${H360TK_DMG_VOL:-/Volumes/Docker}"
 docker_desktop_installed() { [ -d "$DOCKER_APP" ]; }
 
+# A previous failed run can leave the Intel build installed on an Apple Silicon
+# Mac. Starting it never works - Docker refuses with a compatibility dialog.
+# 'file' is used rather than lipo/otool: those are stubs that pop the Xcode dialog.
+docker_app_matches_cpu() {
+  local bin="${DOCKER_APP}/Contents/MacOS/Docker"
+  [ -f "$bin" ] || return 1
+  [ "$APPLE_SILICON" = "1" ] || return 0
+  file "$bin" 2>/dev/null | grep -q 'arm64' && return 0
+  return 1
+}
+
+remove_wrong_docker_app() {
+  warn "The installed Docker Desktop is the Intel build, but this Mac is Apple Silicon."
+  warn "Removing it and installing the correct Apple Silicon build."
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ sudo rm -rf %s%s\n' "$C_DIM" "$DOCKER_APP" "$C_RESET"
+    return 0
+  fi
+  osascript -e 'quit app "Docker"' >/dev/null 2>&1 || true
+  pkill -f 'Docker.app' 2>/dev/null || true
+  sleep 2
+  info "Your password is needed to remove the wrong Docker Desktop"
+  if ( : </dev/tty ) 2>/dev/null; then sudo -v </dev/tty || return 1; else sudo -v || return 1; fi
+  sudo rm -rf "$DOCKER_APP" >>"$LOG_FILE" 2>&1 || return 1
+  ok "Removed the Intel build"
+}
+
 start_docker_desktop() {
   local waited=0
   info "Docker Desktop is installed - starting it"
@@ -426,6 +453,9 @@ install_docker_desktop() {
   fi
   dmg="${TMPDIR:-/tmp}/H360TK-Docker.dmg"
 
+  if docker_desktop_installed && ! docker_app_matches_cpu; then
+    remove_wrong_docker_app || die "Remove /Applications/Docker.app by hand, then re-run."
+  fi
   info "Installing Docker Desktop directly from Docker"
   info "(this avoids needing Homebrew or Xcode command line tools)"
   if [ "$DRY_RUN" = "1" ]; then
@@ -515,8 +545,12 @@ ensure_runtime() {
   if [ "$PLATFORM" = "macos" ]; then
     # Docker Desktop installed but not started is the most common case.
     if docker_desktop_installed; then
-      if start_docker_desktop; then ok "Docker Desktop is running"; return 0; fi
-      warn "Docker Desktop would not start - falling back to Colima"
+      if docker_app_matches_cpu; then
+        if start_docker_desktop; then ok "Docker Desktop is running"; return 0; fi
+        warn "Docker Desktop would not start - trying Colima"
+      else
+        remove_wrong_docker_app || warn "Could not remove the wrong Docker Desktop"
+      fi
     fi
     if [ "$APPLE_SILICON" = "1" ] && command -v colima >/dev/null 2>&1; then
       info "Colima is installed but stopped - starting it"
@@ -644,6 +678,7 @@ open_dashboard() {
 summary() {
   printf '\n%s%s  HEARTS360 Toolkit is running.%s\n\n' "$C_GREEN" "$C_BOLD" "$C_RESET"
   printf '  %sDashboard%s     http://localhost:3000%s\n' "$C_BOLD" "$C_RESET" "$DASHBOARD_PATH"
+  printf '  %sHome%s          http://localhost:3000/d/heart360-home\n' "$C_BOLD" "$C_RESET"
   printf '  %sFile upload%s   http://localhost:8080\n' "$C_BOLD" "$C_RESET"
   printf '  %sSFTP admin%s    http://localhost:8090\n' "$C_BOLD" "$C_RESET"
   printf '  %spgAdmin%s       http://localhost:5050\n' "$C_BOLD" "$C_RESET"
