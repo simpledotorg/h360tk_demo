@@ -80,6 +80,36 @@ run_tty() {
   fi
 }
 
+# Long jobs run through this so the user can see something happening.
+run_live() {
+  log "RUN(live): $*"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ %s%s\n' "$C_DIM" "$*" "$C_RESET"
+    return 0
+  fi
+  local rc
+  printf '\n'
+  # pipefail is on, so a failure in "$@" propagates through tee.
+  "$@" 2>&1 | tee -a "$LOG_FILE"
+  rc=$?
+  printf '\n'
+  return "$rc"
+}
+
+# docker compose inside the install folder, safe in dry-run.
+compose() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ (cd %s && docker compose %s)%s\n' "$C_DIM" "$INSTALL_DIR" "$*" "$C_RESET"
+    return 0
+  fi
+  ( cd "$INSTALL_DIR" && run_live docker compose "$@" )
+}
+
+# "4m12s" from a number of seconds.
+fmt_secs() {
+  if [ "$1" -lt 60 ]; then printf '%ss' "$1"; else printf '%dm%02ds' "$(($1/60))" "$(($1%60))"; fi
+}
+
 usage() {
   cat <<USAGE
 HEARTS360 Toolkit installer
@@ -334,19 +364,19 @@ start_colima() {
     if [ "$MACOS_MAJOR" -ge 13 ] 2>/dev/null; then
       COLIMA_MODE="Apple Virtualization + Rosetta (fast)"
       info "Starting Colima with ${COLIMA_MODE}"
-      if run colima start --vm-type=vz --vz-rosetta --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK"; then
+      if run_live colima start --vm-type=vz --vz-rosetta --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK"; then
         return 0
       fi
       warn "Rosetta mode failed - falling back to Intel emulation"
     fi
     COLIMA_MODE="x86_64 emulation (slower, works on macOS 11-12)"
     info "Starting Colima with ${COLIMA_MODE}"
-    run colima start --arch x86_64 --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
+    run_live colima start --arch x86_64 --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
       || return 1
   else
     COLIMA_MODE="native Intel"
     info "Starting Colima (${COLIMA_MODE})"
-    run colima start --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
+    run_live colima start --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
       || return 1
   fi
 }
@@ -423,7 +453,7 @@ brew_install_missing() {
   fi
   info "Installing:${want}"
   for pkg in $want; do
-    if ! run brew install "$pkg"; then
+    if ! run_live brew install "$pkg"; then
       warn "brew reported a problem installing ${pkg} - checking if it works anyway"
     fi
   done
@@ -640,25 +670,37 @@ prepare_env() {
 start_stack() {
   # Every published image is amd64-only, so be explicit rather than letting Compose guess.
   export DOCKER_DEFAULT_PLATFORM=linux/amd64
-  info "Downloading container images - this is the slow part (about 3 GB)"
-  ( cd "$INSTALL_DIR" && run docker compose pull ) || warn "Some images failed to download; continuing"
-  info "Building the SFTP upload service"
-  ( cd "$INSTALL_DIR" && run docker compose build sftpgo ) || warn "sftpgo build failed - FTP upload may be unavailable"
-  info "Starting all services"
-  ( cd "$INSTALL_DIR" && run docker compose up -d ) || die "The toolkit could not start. See ${LOG_FILE}"
+  local t0 t1
+  info "Downloading 6 container images, about 3 GB - progress shown below"
+  info "This usually takes 5-20 minutes depending on your connection"
+  t0=$(date +%s)
+  compose pull || warn "Some images failed to download; continuing"
+  t1=$(date +%s); ok "Images downloaded in $(fmt_secs $((t1-t0)))"
+
+  info "Building the SFTP upload service (a few minutes)"
+  t0=$(date +%s)
+  compose build sftpgo || warn "sftpgo build failed - FTP upload may be unavailable"
+  t1=$(date +%s); ok "Build finished in $(fmt_secs $((t1-t0)))"
+
+  info "Starting all 7 services"
+  compose up -d || die "The toolkit could not start. See ${LOG_FILE}"
   ok "Containers started"
 }
 
 wait_until_ready() {
   local waited=0
   if [ "$DRY_RUN" = "1" ]; then info "Would wait for http://localhost:${GRAFANA_PORT}/api/health"; return 0; fi
-  printf '      Waiting for the dashboard'
+  info "Grafana is starting up and connecting to the database"
   while [ "$waited" -lt "$READY_TIMEOUT" ]; do
     if curl -fsS --max-time 3 "http://localhost:${GRAFANA_PORT}/api/health" >/dev/null 2>&1; then
-      printf '\n'; ok "Dashboard is responding"; return 0
+      printf '\r      Waiting for the dashboard... ready after %s        \n' "$(fmt_secs "$waited")"
+      ok "Dashboard is responding"
+      return 0
     fi
-    printf '.'; sleep 5; waited=$((waited+5))
+    printf '\r      Waiting for the dashboard... %s elapsed   ' "$(fmt_secs "$waited")"
+    sleep 5; waited=$((waited+5))
   done
+  printf '\n' 
   printf '\n'
   warn "The dashboard did not answer within $((READY_TIMEOUT/60)) minutes"
   info "Watch progress with:  cd ${INSTALL_DIR} && docker compose logs -f grafana"
