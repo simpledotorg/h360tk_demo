@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+#
+# HEARTS360 Toolkit - one-command installer
+#
+#   curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/main/install.sh | bash
+#
+# Supports: macOS 11+ (Intel and Apple Silicon), Ubuntu/Debian/Amazon Linux/RHEL.
+# Written for bash 3.2 so it runs on a stock macOS with no extra tools.
+#
+set -euo pipefail
+
+REPO_OWNER="simpledotorg"
+REPO_NAME="h360tk_demo"
+REF="main"
+INSTALL_DIR="${HOME}/h360tk_demo"
+LOG_FILE="${TMPDIR:-/tmp}/h360tk-install-$(date +%Y%m%d-%H%M%S).log"
+
+DRY_RUN=0
+DO_UNINSTALL=0
+OPEN_BROWSER=1
+FIX_ENV=1
+READY_TIMEOUT=900
+
+GRAFANA_PORT=3000
+REQUIRED_PORTS="3000 5050 8080 8090 2022 2121"
+DASHBOARD_PATH="/d/heart360demo/heart-360-global-dashboard"
+
+# Filled in by detect_platform / size_vm
+PLATFORM=""; ARCH=""; APPLE_SILICON=0; MACOS_MAJOR=0; MACOS_VER=""; DISTRO=""
+VM_CPU=2; VM_MEM=4; VM_DISK=60; COLIMA_MODE=""
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'
+else
+  C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""
+fi
+
+TOTAL_STEPS=9
+STEP_NUM=0
+log()   { printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true; }
+step()  { STEP_NUM=$((STEP_NUM+1)); printf '\n%s[%d/%d]%s %s%s%s\n' "$C_BLUE" "$STEP_NUM" "$TOTAL_STEPS" "$C_RESET" "$C_BOLD" "$*" "$C_RESET"; log "=== STEP $STEP_NUM: $* ==="; }
+info()  { printf '      %s\n' "$*"; log "INFO: $*"; }
+ok()    { printf '      %s+%s %s\n' "$C_GREEN" "$C_RESET" "$*"; log "OK: $*"; }
+warn()  { printf '      %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; log "WARN: $*"; }
+die()   { printf '\n%s  FAILED: %s%s\n\n      Log file: %s\n\n' "$C_RED" "$*" "$C_RESET" "$LOG_FILE" >&2; log "FATAL: $*"; exit 1; }
+
+run() {
+  log "RUN: $*"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ %s%s\n' "$C_DIM" "$*" "$C_RESET"
+    return 0
+  fi
+  "$@" >>"$LOG_FILE" 2>&1
+}
+
+usage() {
+  cat <<USAGE
+HEARTS360 Toolkit installer
+
+  --dry-run        Show every command without running anything
+  --uninstall      Stop and remove the toolkit
+  --dir PATH       Install location (default: ${INSTALL_DIR})
+  --ref REF        Branch or tag to install (default: ${REF})
+  --no-open        Do not open the browser at the end
+  --no-env-fix     Never modify .env
+  -h, --help       Show this message
+
+When piped, pass options after --   e.g.  curl ... | bash -s -- --dry-run
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --uninstall) DO_UNINSTALL=1; TOTAL_STEPS=2 ;;
+    --dir) INSTALL_DIR="${2:-}"; shift ;;
+    --ref) REF="${2:-}"; shift ;;
+    --no-open) OPEN_BROWSER=0 ;;
+    --no-env-fix) FIX_ENV=0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'Unknown option: %s\n' "$1" >&2; usage; exit 1 ;;
+  esac
+  shift
+done
+
+banner() {
+  printf '\n%s===========================================================%s\n' "$C_BOLD" "$C_RESET"
+  printf '%s   HEARTS360 Toolkit installer%s\n' "$C_BOLD" "$C_RESET"
+  printf '%s===========================================================%s\n' "$C_BOLD" "$C_RESET"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '%s   DRY RUN - nothing on this computer will be changed%s\n' "$C_YELLOW" "$C_RESET"
+  fi
+  printf '\n  Install to : %s\n  Version    : %s\n  Log file   : %s\n' "$INSTALL_DIR" "$REF" "$LOG_FILE"
+}
+
+# ------------------------------------------------------------- 1. platform --
+detect_platform() {
+  ARCH="$(uname -m)"
+  case "$(uname -s)" in
+    Darwin)
+      PLATFORM="macos"
+      MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo 0)"
+      MACOS_MAJOR="$(printf '%s' "$MACOS_VER" | cut -d. -f1)"
+      case "$ARCH" in arm64) APPLE_SILICON=1 ;; *) APPLE_SILICON=0 ;; esac
+      if [ "$APPLE_SILICON" = "1" ]; then
+        info "macOS ${MACOS_VER} - Apple Silicon (${ARCH})"
+      else
+        info "macOS ${MACOS_VER} - Intel (${ARCH})"
+      fi
+      if [ "$MACOS_MAJOR" -lt 11 ] 2>/dev/null; then
+        die "macOS ${MACOS_VER} is too old. macOS 11 (Big Sur) or newer is required."
+      fi
+      ;;
+    Linux)
+      PLATFORM="linux"
+      if [ -f /etc/os-release ]; then . /etc/os-release; DISTRO="${ID:-unknown}"; else DISTRO="unknown"; fi
+      info "Linux (${DISTRO}) on ${ARCH}"
+      ;;
+    *) die "Unsupported system: $(uname -s). Windows needs install.ps1 instead." ;;
+  esac
+}
+
+# Choose VM size from the real machine, so small Macs are not over-committed.
+size_vm() {
+  local total_gb cpus free_gb
+  if [ "$PLATFORM" = "macos" ]; then
+    total_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1073741824 ))
+    cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    free_gb="$(df -g "${HOME}" 2>/dev/null | awk 'NR==2 {print $4}')"
+  else
+    total_gb="$(free -g 2>/dev/null | awk 'NR==2 {print $2}')"; [ -n "$total_gb" ] || total_gb=8
+    cpus="$(nproc 2>/dev/null || echo 4)"
+    free_gb="$(df -BG "${HOME}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}')"
+  fi
+  [ -n "$free_gb" ] || free_gb=60
+
+  VM_MEM=$(( total_gb / 2 )); [ "$VM_MEM" -lt 4 ] && VM_MEM=4; [ "$VM_MEM" -gt 8 ] && VM_MEM=8
+  VM_CPU=$(( cpus / 2 ));     [ "$VM_CPU" -lt 2 ] && VM_CPU=2; [ "$VM_CPU" -gt 4 ] && VM_CPU=4
+  VM_DISK=$(( free_gb - 5 )); [ "$VM_DISK" -gt 60 ] && VM_DISK=60
+
+  if [ "$total_gb" -lt 8 ] 2>/dev/null; then
+    warn "This Mac has ${total_gb} GB RAM. The toolkit runs 7 containers and may be slow."
+  fi
+  ok "Machine: ${total_gb} GB RAM, ${cpus} CPUs -> VM sized ${VM_MEM} GB / ${VM_CPU} CPU / ${VM_DISK} GB"
+}
+
+check_not_root() {
+  if [ "$(id -u)" = "0" ] && [ "$PLATFORM" = "macos" ]; then
+    die "Do not run this with sudo on macOS. Run it as your normal user."
+  fi
+}
+
+check_disk() {
+  local avail
+  if [ "$PLATFORM" = "macos" ]; then
+    avail="$(df -g "${HOME}" 2>/dev/null | awk 'NR==2 {print $4}')"
+  else
+    avail="$(df -BG "${HOME}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}')"
+  fi
+  if [ -n "$avail" ] && [ "$avail" -lt 12 ] 2>/dev/null; then
+    die "Only ${avail} GB free disk space. About 12 GB is needed."
+  fi
+  ok "Disk space free: ${avail:-unknown} GB"
+}
+
+check_network() {
+  if ! curl -fsS --max-time 20 -o /dev/null "https://codeload.github.com" 2>/dev/null; then
+    die "Cannot reach github.com. Check internet access, proxy or firewall."
+  fi
+  ok "Internet reachable"
+}
+
+# ---------------------------------------------------------------- 2. ports --
+port_in_use() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+  elif command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"
+  else
+    return 1
+  fi
+}
+
+check_ports() {
+  local busy="" p holder
+  for p in $REQUIRED_PORTS; do
+    if port_in_use "$p"; then busy="${busy} ${p}"; fi
+  done
+  if [ -n "$busy" ]; then
+    warn "These ports are already in use:${busy}"
+    for p in $busy; do
+      if command -v lsof >/dev/null 2>&1; then
+        holder="$(lsof -nP -iTCP:"$p" -sTCP:LISTEN 2>/dev/null | awk 'NR==2 {print $1}')"
+        [ -n "$holder" ] && info "  port ${p} is used by: ${holder}"
+      fi
+    done
+    die "Stop whatever is using those ports, then run this installer again."
+  fi
+  ok "All required ports are free (${REQUIRED_PORTS})"
+}
+
+# -------------------------------------------------------------- 3. runtime --
+docker_working() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
+
+ensure_rosetta() {
+  [ "$APPLE_SILICON" = "1" ] || return 0
+  if /usr/bin/pgrep -q oahd 2>/dev/null || [ -d /Library/Apple/usr/libexec/oah ]; then
+    ok "Rosetta 2 already installed"
+    return 0
+  fi
+  info "Installing Rosetta 2 (needed to run the toolkit's Intel images)"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ softwareupdate --install-rosetta --agree-to-license%s\n' "$C_DIM" "$C_RESET"
+  else
+    softwareupdate --install-rosetta --agree-to-license >>"$LOG_FILE" 2>&1 \
+      || warn "Rosetta install did not complete; will fall back to slower emulation"
+  fi
+}
+
+install_homebrew() {
+  if command -v brew >/dev/null 2>&1; then ok "Homebrew already installed"; return 0; fi
+  # Homebrew may be installed but not on PATH yet (common on a fresh Mac).
+  local p
+  for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [ -x "$p" ]; then eval "$("$p" shellenv)"; ok "Found Homebrew at ${p}"; return 0; fi
+  done
+  info "Installing Homebrew - macOS will ask for your password"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ /bin/bash -c "$(curl -fsSL .../Homebrew/install/HEAD/install.sh)"%s\n' "$C_DIM" "$C_RESET"
+    return 0
+  fi
+  if [ -t 0 ]; then
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
+      || die "Homebrew installation failed."
+  else
+    # Script was piped into bash, so stdin is the script. Read the password from the terminal.
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty \
+      || die "Homebrew installation failed."
+  fi
+  for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [ -x "$p" ] && eval "$("$p" shellenv)" && break
+  done
+  command -v brew >/dev/null 2>&1 || die "Homebrew installed but not found on PATH. Open a new terminal and re-run."
+  ok "Homebrew ready"
+}
+
+link_compose_plugin() {
+  # Homebrew does not register docker-compose as a CLI plugin; 'docker compose' fails without it.
+  local plugin_dir="${HOME}/.docker/cli-plugins" prefix target
+  run mkdir -p "$plugin_dir"
+  prefix="$( (brew --prefix 2>/dev/null) || true )"
+  [ -n "$prefix" ] || prefix="/opt/homebrew"
+  target="${prefix}/opt/docker-compose/bin/docker-compose"
+  if [ -f "$target" ] || [ "$DRY_RUN" = "1" ]; then
+    run ln -sfn "$target" "${plugin_dir}/docker-compose"
+    ok "Registered 'docker compose' plugin"
+  else
+    warn "docker-compose binary not found at ${target}"
+  fi
+}
+
+start_colima() {
+  # Already running?
+  if colima status >/dev/null 2>&1; then
+    ok "Colima is already running"
+    return 0
+  fi
+  if [ "$APPLE_SILICON" = "1" ]; then
+    if [ "$MACOS_MAJOR" -ge 13 ] 2>/dev/null; then
+      COLIMA_MODE="Apple Virtualization + Rosetta (fast)"
+      info "Starting Colima with ${COLIMA_MODE}"
+      if run colima start --vm-type=vz --vz-rosetta --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK"; then
+        return 0
+      fi
+      warn "Rosetta mode failed - falling back to Intel emulation"
+    fi
+    COLIMA_MODE="x86_64 emulation (slower, works on macOS 11-12)"
+    info "Starting Colima with ${COLIMA_MODE}"
+    run colima start --arch x86_64 --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
+      || die "Colima could not start. See ${LOG_FILE}"
+  else
+    COLIMA_MODE="native Intel"
+    info "Starting Colima (${COLIMA_MODE})"
+    run colima start --cpu "$VM_CPU" --memory "$VM_MEM" --disk "$VM_DISK" \
+      || die "Colima could not start. See ${LOG_FILE}"
+  fi
+}
+
+install_runtime_macos() {
+  ensure_rosetta
+  install_homebrew
+  info "Installing Colima and the Docker tools"
+  run brew install colima docker docker-compose || die "brew install failed. See ${LOG_FILE}"
+  link_compose_plugin
+  start_colima
+  ok "Container runtime is running"
+}
+
+install_runtime_linux() {
+  info "Installing Docker Engine"
+  if [ "$DISTRO" = "amzn" ]; then
+    run sudo dnf install -y docker || die "Docker install failed"
+    run sudo systemctl enable --now docker || true
+  else
+    if [ "$DRY_RUN" = "1" ]; then
+      printf '      %s$ curl -fsSL https://get.docker.com | sudo sh%s\n' "$C_DIM" "$C_RESET"
+    else
+      curl -fsSL https://get.docker.com -o /tmp/get-docker.sh || die "Could not download Docker installer"
+      sudo sh /tmp/get-docker.sh >>"$LOG_FILE" 2>&1 || die "Docker install failed. See ${LOG_FILE}"
+    fi
+    run sudo systemctl enable --now docker || true
+  fi
+  run sudo usermod -aG docker "$USER" || true
+  warn "You may need to log out and back in before docker works without sudo"
+  ok "Docker Engine installed"
+}
+
+ensure_runtime() {
+  if docker_working; then
+    ok "Docker is already installed and running"
+    return 0
+  fi
+  # Docker CLI present but engine stopped - on macOS that usually just means Colima is down.
+  if [ "$PLATFORM" = "macos" ] && command -v colima >/dev/null 2>&1; then
+    info "Docker found but not running - starting Colima"
+    start_colima
+    docker_working && { ok "Container runtime is running"; return 0; }
+  fi
+  if [ "$PLATFORM" = "macos" ]; then install_runtime_macos; else install_runtime_linux; fi
+  if [ "$DRY_RUN" != "1" ] && ! docker_working; then
+    die "Docker is still not responding. Open a new terminal and run this installer again."
+  fi
+}
+
+# ------------------------------------------------------------- 4. download --
+download_toolkit() {
+  local url keep_env tmp extracted
+  url="https://codeload.github.com/${REPO_OWNER}/${REPO_NAME}/tar.gz/${REF}"
+  if [ -d "$INSTALL_DIR" ]; then
+    warn "${INSTALL_DIR} already exists - updating files, your uploaded data is kept"
+  fi
+  info "Downloading ${REPO_NAME} (${REF})"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ curl -fsSL %s | tar xz%s\n' "$C_DIM" "$url" "$C_RESET"
+    run mkdir -p "$INSTALL_DIR"
+    ok "Toolkit files would be placed in ${INSTALL_DIR}"
+    return 0
+  fi
+  tmp="$(mktemp -d)"
+  curl -fsSL "$url" -o "${tmp}/src.tar.gz" || die "Download failed. Is the version '${REF}' correct?"
+  tar xzf "${tmp}/src.tar.gz" -C "$tmp" || die "Could not unpack the download"
+  extracted="$(find "$tmp" -maxdepth 1 -type d -name "${REPO_NAME}-*" | head -1)"
+  [ -n "$extracted" ] || die "Unexpected archive contents"
+  mkdir -p "$INSTALL_DIR"
+  # An update must never silently wipe settings the user edited.
+  keep_env=0
+  if [ -f "${INSTALL_DIR}/.env" ]; then cp "${INSTALL_DIR}/.env" "${tmp}/keep.env"; keep_env=1; fi
+  ( cd "$extracted" && tar cf - . ) | ( cd "$INSTALL_DIR" && tar xf - ) || die "Could not copy files"
+  if [ "$keep_env" = "1" ]; then
+    if cmp -s "${tmp}/keep.env" "${INSTALL_DIR}/.env"; then
+      :
+    else
+      cp "${INSTALL_DIR}/.env" "${INSTALL_DIR}/.env.new"
+      warn "Your existing .env was kept; the new default is saved as .env.new"
+    fi
+    cp "${tmp}/keep.env" "${INSTALL_DIR}/.env"
+  fi
+  rm -rf "$tmp"
+  [ -f "${INSTALL_DIR}/docker-compose.yml" ] || die "docker-compose.yml is missing after download"
+  ok "Toolkit files in ${INSTALL_DIR}"
+}
+
+prepare_dirs() {
+  local d
+  for d in .upload .export logs/sftpgo-ingest; do
+    run mkdir -p "${INSTALL_DIR}/${d}"
+  done
+  ok "Created upload, export and log folders"
+}
+
+prepare_env() {
+  local env_file="${INSTALL_DIR}/.env" my_uid my_gid cur_uid cur_gid host
+  if [ "$DRY_RUN" = "1" ]; then info "Would check HOST_UID/HOST_GID match this machine"; return 0; fi
+  if [ ! -f "$env_file" ]; then warn ".env not found - skipping"; return 0; fi
+  my_uid="$(id -u)"; my_gid="$(id -g)"
+  cur_uid="$(grep -E '^HOST_UID=' "$env_file" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')"
+  cur_gid="$(grep -E '^HOST_GID=' "$env_file" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')"
+  if [ "$cur_uid" = "$my_uid" ] && [ "$cur_gid" = "$my_gid" ]; then
+    ok "HOST_UID/HOST_GID already match this machine (${my_uid}:${my_gid})"
+  elif [ "$FIX_ENV" = "0" ]; then
+    warn "HOST_UID/HOST_GID are ${cur_uid}:${cur_gid} but this user is ${my_uid}:${my_gid} - uploads may fail"
+  else
+    cp "$env_file" "${env_file}.bak"
+    sed -i.tmp -E "s/^HOST_UID=.*/HOST_UID=${my_uid}/; s/^HOST_GID=.*/HOST_GID=${my_gid}/" "$env_file"
+    rm -f "${env_file}.tmp"
+    ok "Set HOST_UID=${my_uid} HOST_GID=${my_gid} (was ${cur_uid}:${cur_gid}, backup .env.bak)"
+  fi
+  if grep -qE '^UPLOAD_PROTOCOL=sftp' "$env_file" 2>/dev/null; then
+    host="$(grep -E '^SFTP_HOST=' "$env_file" | head -1 | cut -d= -f2 | tr -d '[:space:]')"
+    warn "Exports are set to upload to remote host ${host}"
+    info "  To keep everything local, set UPLOAD_PROTOCOL=local in ${env_file}"
+  fi
+}
+
+# ---------------------------------------------------------------- 5. start --
+start_stack() {
+  # Every published image is amd64-only, so be explicit rather than letting Compose guess.
+  export DOCKER_DEFAULT_PLATFORM=linux/amd64
+  info "Downloading container images - this is the slow part (about 3 GB)"
+  ( cd "$INSTALL_DIR" && run docker compose pull ) || warn "Some images failed to download; continuing"
+  info "Building the SFTP upload service"
+  ( cd "$INSTALL_DIR" && run docker compose build sftpgo ) || warn "sftpgo build failed - FTP upload may be unavailable"
+  info "Starting all services"
+  ( cd "$INSTALL_DIR" && run docker compose up -d ) || die "The toolkit could not start. See ${LOG_FILE}"
+  ok "Containers started"
+}
+
+wait_until_ready() {
+  local waited=0
+  if [ "$DRY_RUN" = "1" ]; then info "Would wait for http://localhost:${GRAFANA_PORT}/api/health"; return 0; fi
+  printf '      Waiting for the dashboard'
+  while [ "$waited" -lt "$READY_TIMEOUT" ]; do
+    if curl -fsS --max-time 3 "http://localhost:${GRAFANA_PORT}/api/health" >/dev/null 2>&1; then
+      printf '\n'; ok "Dashboard is responding"; return 0
+    fi
+    printf '.'; sleep 5; waited=$((waited+5))
+  done
+  printf '\n'
+  warn "The dashboard did not answer within $((READY_TIMEOUT/60)) minutes"
+  info "Watch progress with:  cd ${INSTALL_DIR} && docker compose logs -f grafana"
+  return 1
+}
+
+open_dashboard() {
+  local url="http://localhost:${GRAFANA_PORT}${DASHBOARD_PATH}"
+  [ "$OPEN_BROWSER" = "1" ] || return 0
+  if [ "$PLATFORM" = "macos" ]; then
+    run open "$url" || true
+  elif command -v xdg-open >/dev/null 2>&1; then
+    run xdg-open "$url" || true
+  fi
+}
+
+summary() {
+  printf '\n%s%s  HEARTS360 Toolkit is running.%s\n\n' "$C_GREEN" "$C_BOLD" "$C_RESET"
+  printf '  %sDashboard%s     http://localhost:3000%s\n' "$C_BOLD" "$C_RESET" "$DASHBOARD_PATH"
+  printf '  %sFile upload%s   http://localhost:8080\n' "$C_BOLD" "$C_RESET"
+  printf '  %sSFTP admin%s    http://localhost:8090\n' "$C_BOLD" "$C_RESET"
+  printf '  %spgAdmin%s       http://localhost:5050\n' "$C_BOLD" "$C_RESET"
+  printf '  %sFTP%s           ftp://127.0.0.1:2121\n\n' "$C_BOLD" "$C_RESET"
+  printf '  Usernames and passwords are in %s/.env\n\n' "$INSTALL_DIR"
+  printf '  %sEveryday commands%s\n' "$C_BOLD" "$C_RESET"
+  printf '    cd %s\n' "$INSTALL_DIR"
+  printf '    docker compose ps          # what is running\n'
+  printf '    docker compose logs -f     # watch the logs\n'
+  printf '    docker compose stop        # stop the toolkit\n'
+  printf '    docker compose start       # start it again\n\n'
+  if [ "$PLATFORM" = "macos" ]; then
+    printf '  Note: the toolkit needs Colima running. After a reboot: colima start\n\n'
+  fi
+  printf '  Uninstall:  curl -fsSL https://raw.githubusercontent.com/%s/%s/main/install.sh | bash -s -- --uninstall\n\n' "$REPO_OWNER" "$REPO_NAME"
+}
+
+do_uninstall() {
+  step "Stopping the toolkit"
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
+    ( cd "$INSTALL_DIR" && run docker compose down -v ) || warn "Containers may already be stopped"
+    ok "Containers and data removed"
+  else
+    warn "No installation found at ${INSTALL_DIR}"
+  fi
+  step "Removing files"
+  run rm -rf "$INSTALL_DIR"
+  ok "Removed ${INSTALL_DIR}"
+  printf '\n  Uninstalled. Colima and Docker were left installed.\n\n'
+}
+
+main() {
+  : > "$LOG_FILE" 2>/dev/null || LOG_FILE=/dev/null
+  banner
+  detect_platform
+  if [ "$DO_UNINSTALL" = "1" ]; then do_uninstall; exit 0; fi
+
+  step "Checking this computer"
+  check_not_root; check_disk; check_network; size_vm
+
+  step "Checking that the ports are free"
+  check_ports
+
+  step "Setting up the container runtime"
+  ensure_runtime
+
+  step "Downloading the toolkit"
+  download_toolkit
+
+  step "Preparing folders"
+  prepare_dirs
+
+  step "Checking settings"
+  prepare_env
+
+  step "Starting the toolkit"
+  start_stack
+
+  step "Waiting until it is ready"
+  wait_until_ready || true
+
+  step "Opening the dashboard"
+  open_dashboard
+  ok "Finished"
+  summary
+}
+
+main "$@"
