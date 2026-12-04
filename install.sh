@@ -54,6 +54,22 @@ run() {
   "$@" >>"$LOG_FILE" 2>&1
 }
 
+# Some installs (casks) ask for a password. When this script is piped into bash,
+# stdin is the script itself, so the prompt must come from the terminal.
+run_tty() {
+  log "RUN(tty): $*"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ %s%s\n' "$C_DIM" "$*" "$C_RESET"
+    return 0
+  fi
+  # /dev/tty can exist yet be unusable (cron, CI, nested pipes) - probe it.
+  if ( : </dev/tty ) 2>/dev/null; then
+    "$@" </dev/tty >>"$LOG_FILE" 2>&1
+  else
+    "$@" >>"$LOG_FILE" 2>&1
+  fi
+}
+
 usage() {
   cat <<USAGE
 HEARTS360 Toolkit installer
@@ -233,10 +249,12 @@ install_homebrew() {
   if [ -t 0 ]; then
     /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
       || die "Homebrew installation failed."
-  else
-    # Script was piped into bash, so stdin is the script. Read the password from the terminal.
+  elif ( : </dev/tty ) 2>/dev/null; then
+    # Piped into bash, so stdin is the script itself: take the password from the terminal.
     /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty \
       || die "Homebrew installation failed."
+  else
+    die "Homebrew is needed but there is no terminal to ask for your password. Install Homebrew from https://brew.sh then run this again."
   fi
   for p in /opt/homebrew/bin/brew /usr/local/bin/brew; do
     [ -x "$p" ] && eval "$("$p" shellenv)" && break
@@ -287,14 +305,89 @@ start_colima() {
   fi
 }
 
+# H360TK_DOCKER_APP exists so the test suite can point this elsewhere.
+DOCKER_APP="${H360TK_DOCKER_APP:-/Applications/Docker.app}"
+docker_desktop_installed() { [ -d "$DOCKER_APP" ]; }
+
+start_docker_desktop() {
+  local waited=0
+  info "Docker Desktop is installed - starting it"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ open -a Docker%s\n' "$C_DIM" "$C_RESET"
+    return 0
+  fi
+  # A freshly installed Docker Desktop has not linked its CLI yet, so make its
+  # own copies reachable before polling.
+  local d
+  for d in "${DOCKER_APP}/Contents/Resources/bin" "${HOME}/.docker/bin" /usr/local/bin; do
+    [ -d "$d" ] && case ":${PATH}:" in *":${d}:"*) : ;; *) PATH="${PATH}:${d}" ;; esac
+  done
+  export PATH
+  open -a Docker >>"$LOG_FILE" 2>&1 || return 1
+  printf '      Waiting for Docker Desktop to start'
+  while [ "$waited" -lt 150 ]; do
+    if docker info >/dev/null 2>&1; then printf '\n'; return 0; fi
+    printf '.'; sleep 5; waited=$((waited+5))
+  done
+  printf '\n'
+  return 1
+}
+
+# Install only what is genuinely missing. Installing 'docker' when Docker
+# Desktop already provides it makes Homebrew fail on a symlink clash.
+brew_install_missing() {
+  local want="" pkg
+  command -v colima >/dev/null 2>&1 || want="${want} colima"
+  command -v docker >/dev/null 2>&1 || want="${want} docker"
+  if ! docker compose version >/dev/null 2>&1; then
+    [ -f "${HOME}/.docker/cli-plugins/docker-compose" ] || want="${want} docker-compose"
+  fi
+  if [ -z "$want" ]; then
+    ok "Colima and the Docker tools are already present"
+    return 0
+  fi
+  info "Installing:${want}"
+  for pkg in $want; do
+    if ! run brew install "$pkg"; then
+      warn "brew reported a problem installing ${pkg} - checking if it works anyway"
+    fi
+  done
+  command -v colima >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ] || die "Colima could not be installed. See ${LOG_FILE}"
+  command -v docker >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ] || die "The 'docker' command is still missing. See ${LOG_FILE}"
+  ok "Container tools ready"
+}
+
+# Intel Macs: Homebrew has no prebuilt colima/docker for recent macOS, so
+# installing them would compile from source and fail. Docker Desktop ships a
+# ready-made Intel build instead.
+install_docker_desktop() {
+  if [ "${MACOS_MAJOR:-0}" -lt 14 ] 2>/dev/null; then
+    printf '\n'
+    warn "On an Intel Mac, this installer needs macOS 14 or newer."
+    warn "Your macOS ${MACOS_VER} needs Docker Desktop installed by hand:"
+    warn "  https://docs.docker.com/desktop/setup/install/mac-install/"
+    die "Install Docker Desktop, start it, then run this installer again."
+  fi
+  info "Intel Mac detected - installing Docker Desktop"
+  info "(Colima has no prebuilt Intel build for macOS ${MACOS_VER})"
+  info "You may be asked for your Mac password"
+  run_tty brew install --cask docker-desktop \
+    || die "Docker Desktop could not be installed. See ${LOG_FILE}"
+  start_docker_desktop || die "Docker Desktop installed but would not start. Open it from Applications, then re-run."
+  ok "Docker Desktop is running"
+}
+
 install_runtime_macos() {
-  ensure_rosetta
   install_homebrew
-  info "Installing Colima and the Docker tools"
-  run brew install colima docker docker-compose || die "brew install failed. See ${LOG_FILE}"
-  link_compose_plugin
-  start_colima
-  ok "Container runtime is running"
+  if [ "$APPLE_SILICON" = "1" ]; then
+    ensure_rosetta
+    brew_install_missing
+    docker compose version >/dev/null 2>&1 || link_compose_plugin
+    start_colima
+    ok "Container runtime is running"
+  else
+    install_docker_desktop
+  fi
 }
 
 install_runtime_linux() {
@@ -321,13 +414,21 @@ ensure_runtime() {
     ok "Docker is already installed and running"
     return 0
   fi
-  # Docker CLI present but engine stopped - on macOS that usually just means Colima is down.
-  if [ "$PLATFORM" = "macos" ] && command -v colima >/dev/null 2>&1; then
-    info "Docker found but not running - starting Colima"
-    start_colima
-    docker_working && { ok "Container runtime is running"; return 0; }
+  if [ "$PLATFORM" = "macos" ]; then
+    # Docker Desktop installed but not started is the most common case.
+    if docker_desktop_installed; then
+      if start_docker_desktop; then ok "Docker Desktop is running"; return 0; fi
+      warn "Docker Desktop would not start - falling back to Colima"
+    fi
+    if [ "$APPLE_SILICON" = "1" ] && command -v colima >/dev/null 2>&1; then
+      info "Colima is installed but stopped - starting it"
+      start_colima
+      docker_working && { ok "Container runtime is running"; return 0; }
+    fi
+    install_runtime_macos
+  else
+    install_runtime_linux
   fi
-  if [ "$PLATFORM" = "macos" ]; then install_runtime_macos; else install_runtime_linux; fi
   if [ "$DRY_RUN" != "1" ] && ! docker_working; then
     die "Docker is still not responding. Open a new terminal and run this installer again."
   fi
