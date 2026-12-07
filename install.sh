@@ -724,10 +724,30 @@ prepare_dirs() {
   ok "Created upload, export and log folders"
 }
 
+check_env_upload_target() {
+  local env_file="$1" host
+  grep -qE '^UPLOAD_PROTOCOL=sftp' "$env_file" 2>/dev/null || return 0
+  host="$(grep -E '^SFTP_HOST=' "$env_file" | head -1 | cut -d= -f2 | tr -d '[:space:]')"
+  warn "Exports are set to upload to remote host ${host}"
+  info "  To keep everything local, set UPLOAD_PROTOCOL=local in ${env_file}"
+}
+
 prepare_env() {
-  local env_file="${INSTALL_DIR}/.env" my_uid my_gid cur_uid cur_gid host
+  local env_file="${INSTALL_DIR}/.env" my_uid my_gid cur_uid cur_gid
   if [ "$DRY_RUN" = "1" ]; then info "Would check HOST_UID/HOST_GID match this machine"; return 0; fi
   if [ ! -f "$env_file" ]; then warn ".env not found - skipping"; return 0; fi
+  # On macOS, DO NOT touch HOST_UID/HOST_GID.
+  # Docker runs inside a Linux VM there, and the VM already maps bind-mounted
+  # folders to the container's user - so matching ids buys nothing. Worse, the
+  # sftpgo image keeps its database in /var/lib/sftpgo, owned by uid 1000. Set
+  # the container's user to the Mac's own 501:20 and sftpgo cannot create its
+  # database, crashes on startup, and port 8090 is dead.
+  # Matching ids is only needed on Linux, where bind mounts keep real ids.
+  if [ "$PLATFORM" = "macos" ]; then
+    ok "Leaving HOST_UID/HOST_GID alone (macOS maps folder owners for you)"
+    check_env_upload_target "$env_file"
+    return 0
+  fi
   my_uid="$(id -u)"; my_gid="$(id -g)"
   cur_uid="$(grep -E '^HOST_UID=' "$env_file" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')"
   cur_gid="$(grep -E '^HOST_GID=' "$env_file" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')"
@@ -741,11 +761,7 @@ prepare_env() {
     rm -f "${env_file}.tmp"
     ok "Set HOST_UID=${my_uid} HOST_GID=${my_gid} (was ${cur_uid}:${cur_gid}, backup .env.bak)"
   fi
-  if grep -qE '^UPLOAD_PROTOCOL=sftp' "$env_file" 2>/dev/null; then
-    host="$(grep -E '^SFTP_HOST=' "$env_file" | head -1 | cut -d= -f2 | tr -d '[:space:]')"
-    warn "Exports are set to upload to remote host ${host}"
-    info "  To keep everything local, set UPLOAD_PROTOCOL=local in ${env_file}"
-  fi
+  check_env_upload_target "$env_file"
 }
 
 # The installer downloads the repository's main branch, which may still carry
@@ -835,6 +851,37 @@ sftpgo_platform_ok() {
   [ "$arch" = "$want" ]
 }
 
+# "docker compose up -d" succeeds even when a container starts and immediately
+# crashes, so say plainly which services are not running and why. Without this
+# a broken service is invisible until someone opens its page and finds nothing.
+report_dead_services() {
+  local dead svc n
+  if [ "$DRY_RUN" = "1" ]; then return 0; fi
+  # Give the containers a moment to crash, if they are going to.
+  sleep "${H360TK_SETTLE:-5}"
+  # grep exits 1 when every service is running, and pipefail would turn that
+  # into a fatal error, so swallow it: an empty list is the good case.
+  dead="$( ( cd "$INSTALL_DIR" \
+    && docker compose ps --all --format '{{.Service}} {{.State}}' 2>/dev/null \
+    | grep -v ' running$' | awk '{print $1}' | tr '\n' ' ' ) || true )"
+  dead="$(printf '%s' "$dead" | sed 's/[[:space:]]*$//')"
+  if [ -z "$dead" ]; then
+    ok "All services are running"
+    return 0
+  fi
+  warn "These services are NOT running: ${dead}"
+  for svc in $dead; do
+    info "  --- last lines from ${svc} ---"
+    n=0
+    ( cd "$INSTALL_DIR" && docker compose logs --tail 5 "$svc" 2>&1 ) | while IFS= read -r line; do
+      n=$((n+1)); [ "$n" -le 5 ] || break
+      printf '      %s%s%s\n' "$C_DIM" "$(printf '%s' "$line" | cut -c1-160)" "$C_RESET"
+    done
+    log "${svc} is not running"
+  done
+  warn "The rest of the toolkit is still usable; see ${LOG_FILE}"
+}
+
 # ---------------------------------------------------------------- 5. start --
 start_stack() {
   # Every published image is amd64-only, so be explicit rather than letting Compose guess.
@@ -858,6 +905,7 @@ start_stack() {
   info "Starting all 7 services"
   compose up -d || die "The toolkit could not start. See ${LOG_FILE}"
   ok "Containers started"
+  report_dead_services
 }
 
 wait_until_ready() {
