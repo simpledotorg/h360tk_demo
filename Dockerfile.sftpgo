@@ -1,5 +1,8 @@
 # Heart360TK: SFTPGo + Python venv; hook reads DB + INGEST_SCRIPT from mounted config/sftpgo-ingest.env.
-FROM drakkan/sftpgo:latest
+# Pinned on purpose: ":latest" moves, so the same installer could build a
+# different image on two machines, or break with no change on our side.
+ARG SFTPGO_VERSION=v2.7.6
+FROM drakkan/sftpgo:${SFTPGO_VERSION}
 
 ARG INGEST_SCRIPT_PATH=/scripts/ingest_file_h360tk.py
 

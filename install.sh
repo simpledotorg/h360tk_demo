@@ -57,7 +57,14 @@ DASHBOARD_PATH="/d/heart360_showcase/hypertension-and-diabetes-program"
 SFTPGO_IMAGE="h360tk-sftpgo:local"
 SFTPGO_DOCKERFILE="Dockerfile.sftpgo"
 SFTPGO_INGEST_PATH="/scripts/ingest_file_h360tk.py"
+SFTPGO_OVERRIDE="docker-compose.override.yml"
+# Pinned base image for the local build. ":latest" would let the same installer
+# produce a different image on two machines, or break with no change here.
+SFTPGO_BASE_VERSION="v2.7.6"
+# The six published images exist only for amd64.
 TARGET_PLATFORM="linux/amd64"
+# Filled in at run time: the platform sftpgo is actually built for.
+SFTPGO_PLATFORM=""
 
 # Filled in by detect_platform / size_vm
 PLATFORM=""; ARCH=""; APPLE_SILICON=0; TRANSLATED=0; MACOS_MAJOR=0; MACOS_VER=""; DISTRO=""
@@ -741,33 +748,91 @@ prepare_env() {
   fi
 }
 
-# Build sftpgo for amd64, never for the Mac's native arm64.
-# Any image left over from an earlier run is removed first: a stale arm64 image
-# would be reused and would then be rejected at startup.
+# The installer downloads the repository's main branch, which may still carry
+# "drakkan/sftpgo:latest". Pin it here too, so every machine builds the same
+# base image even before the Dockerfile change reaches main.
+pin_sftpgo_base() {
+  local f="${INSTALL_DIR}/${SFTPGO_DOCKERFILE}"
+  [ -f "$f" ] || return 0
+  grep -q 'drakkan/sftpgo:latest' "$f" 2>/dev/null || return 0
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ pin %s to drakkan/sftpgo:%s%s\n' "$C_DIM" "$SFTPGO_DOCKERFILE" "$SFTPGO_BASE_VERSION" "$C_RESET"
+    return 0
+  fi
+  info "Pinning the SFTP base image to drakkan/sftpgo:${SFTPGO_BASE_VERSION}"
+  sed -i.bak "s|drakkan/sftpgo:latest|drakkan/sftpgo:${SFTPGO_BASE_VERSION}|" "$f" \
+    && rm -f "${f}.bak" \
+    && log "Pinned ${f}"
+}
+
+# Which platform can this Docker daemon actually build for? Ask the daemon, not
+# the Mac: Colima on macOS 11-12 runs an x86_64 VM on an arm64 Mac.
+docker_server_platform() {
+  local a
+  a="$(docker version --format '{{.Server.Arch}}' 2>/dev/null || true)"
+  case "$a" in
+    amd64|arm64) printf 'linux/%s' "$a"; return 0 ;;
+  esac
+  if [ "$APPLE_SILICON" = "1" ]; then printf 'linux/arm64'; else printf 'linux/amd64'; fi
+}
+
+# sftpgo is built here, on this machine, so build it for THIS machine.
+# Forcing linux/amd64 fails on Apple Silicon: Colima ships the old Docker
+# builder, which cannot cross-build - it quietly fetches arm64 packages and
+# then refuses to tag the result as amd64. Containers of different platforms
+# run side by side happily, so there is nothing to gain by forcing it.
 build_sftpgo() {
   if [ "$DRY_RUN" = "1" ]; then
     printf '      %s$ docker image rm -f %s%s\n' "$C_DIM" "$SFTPGO_IMAGE" "$C_RESET"
-    printf '      %s$ (cd %s && docker build --platform %s -t %s -f %s .)%s\n' \
-      "$C_DIM" "$INSTALL_DIR" "$TARGET_PLATFORM" "$SFTPGO_IMAGE" "$SFTPGO_DOCKERFILE" "$C_RESET"
+    printf '      %s$ (cd %s && docker build --platform <this machine> -t %s -f %s .)%s\n' \
+      "$C_DIM" "$INSTALL_DIR" "$SFTPGO_IMAGE" "$SFTPGO_DOCKERFILE" "$C_RESET"
     return 0
   fi
+  pin_sftpgo_base
   log "Removing any previous ${SFTPGO_IMAGE}"
   docker image rm -f "$SFTPGO_IMAGE" >>"$LOG_FILE" 2>&1 || true
-  ( cd "$INSTALL_DIR" && run_live docker build \
-      --platform "$TARGET_PLATFORM" \
+  # DOCKER_DEFAULT_PLATFORM is amd64 for the published images; it must not leak
+  # into this build, or the base image is pulled for the wrong platform.
+  ( cd "$INSTALL_DIR" \
+    && unset DOCKER_DEFAULT_PLATFORM \
+    && run_live docker build \
+      --platform "$SFTPGO_PLATFORM" \
       -t "$SFTPGO_IMAGE" \
       -f "$SFTPGO_DOCKERFILE" \
       --build-arg "INGEST_SCRIPT_PATH=${SFTPGO_INGEST_PATH}" \
+      --build-arg "SFTPGO_VERSION=${SFTPGO_BASE_VERSION}" \
       . )
 }
 
-# Confirm the image we just built really is amd64 before trying to start it.
-sftpgo_is_amd64() {
-  local arch
+# Compose is run with DOCKER_DEFAULT_PLATFORM=linux/amd64 for the published
+# images. Tell it that this one service is different, so it does not demand an
+# amd64 sftpgo and refuse to start.
+write_sftpgo_override() {
+  local f="${INSTALL_DIR}/${SFTPGO_OVERRIDE}"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ write %s (sftpgo platform: <this machine>)%s\n' "$C_DIM" "$f" "$C_RESET"
+    return 0
+  fi
+  cat > "$f" <<EOF
+# Written by install.sh - rewritten on every run, safe to delete.
+# The published images are amd64-only, so the installer asks Compose for amd64.
+# sftpgo is built on this machine instead, so it is pinned to this machine's
+# own platform. Mixed-platform containers run together without a problem.
+services:
+  sftpgo:
+    platform: ${SFTPGO_PLATFORM}
+EOF
+  log "Wrote ${f} pinning sftpgo to ${SFTPGO_PLATFORM}"
+}
+
+# Confirm the image we built is the platform we asked for, before starting it.
+sftpgo_platform_ok() {
+  local arch want
   if [ "$DRY_RUN" = "1" ]; then return 0; fi
+  want="${SFTPGO_PLATFORM##*/}"
   arch="$(docker image inspect --format '{{.Architecture}}' "$SFTPGO_IMAGE" 2>/dev/null || echo unknown)"
-  log "sftpgo image architecture: ${arch}"
-  [ "$arch" = "amd64" ]
+  log "sftpgo image architecture: ${arch} (wanted ${want})"
+  [ "$arch" = "$want" ]
 }
 
 # ---------------------------------------------------------------- 5. start --
@@ -781,12 +846,14 @@ start_stack() {
   compose pull || warn "Some images failed to download; continuing"
   t1=$(date +%s); ok "Images downloaded in $(fmt_secs $((t1-t0)))"
 
-  info "Building the SFTP upload service for ${TARGET_PLATFORM} (a few minutes)"
-  info "This is built on your Mac, so it must be forced to match the downloaded images"
+  SFTPGO_PLATFORM="$(docker_server_platform)"
+  info "Building the SFTP upload service for ${SFTPGO_PLATFORM} (a few minutes)"
+  info "This one is built here, so it is built for this machine's own chip"
   t0=$(date +%s)
   build_sftpgo || die "The SFTP upload service could not be built. See ${LOG_FILE}"
-  sftpgo_is_amd64 || die "The SFTP upload service was built for the wrong chip type. See ${LOG_FILE}"
-  t1=$(date +%s); ok "Build finished in $(fmt_secs $((t1-t0))) (${TARGET_PLATFORM})"
+  sftpgo_platform_ok || die "The SFTP upload service was built for the wrong chip type. See ${LOG_FILE}"
+  write_sftpgo_override
+  t1=$(date +%s); ok "Build finished in $(fmt_secs $((t1-t0))) (${SFTPGO_PLATFORM})"
 
   info "Starting all 7 services"
   compose up -d || die "The toolkit could not start. See ${LOG_FILE}"
