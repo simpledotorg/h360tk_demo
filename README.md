@@ -1,4 +1,35 @@
-In order to launch this h360tk_demo on local:
+## Install in one command (recommended)
+
+You do **not** need git or Docker installed first. Open **Terminal** and paste
+this one line. It checks your machine, installs Docker if it is missing,
+downloads this repository, starts the toolkit and opens the dashboard.
+
+```
+curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/test-toolkit-installer/install.sh | bash
+```
+
+> Once `install.sh` is merged into `main`, use this instead:
+> `curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/main/install.sh | bash`
+
+Works on macOS 11 or newer (both Intel and Apple Silicon) and on
+Ubuntu/Debian/Amazon Linux/RHEL. It takes 10-30 minutes the first time, mostly
+spent downloading about 3 GB of container images. Progress is shown as it goes.
+
+**See what it would do, without changing anything:**
+
+```
+curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/main/install.sh | bash -s -- --dry-run
+```
+
+**Remove everything it installed:**
+
+```
+curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/main/install.sh | bash -s -- --uninstall
+```
+
+---
+
+## Install manually (if you already have git and Docker)
 
 ```
 git clone https://github.com/simpledotorg/h360tk_demo.git
@@ -8,7 +39,7 @@ docker compose up -d
 
 Once the system is running, access the dashboard at:
 
-- **URL:** http://localhost:3000/d/heart360demo/heart-360-global-dashboard
+- **URL:** http://localhost:3000/d/heart360_showcase/hypertension-and-diabetes-program
 - **Username:** `admin`
 - **Password:** `Admin@Heart360`
 

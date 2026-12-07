@@ -2,8 +2,36 @@
 #
 # HEARTS360 Toolkit - one-command installer
 #
+# ---------------------------------------------------------------------------
+# HOW TO RUN THIS - copy one line into Terminal
+# ---------------------------------------------------------------------------
+#
+# Install (while the installer lives on the test-toolkit-installer branch):
+#
+#   curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/test-toolkit-installer/install.sh | bash
+#
+# Install (use this once the installer is merged into the main branch):
+#
 #   curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/main/install.sh | bash
 #
+# Remove everything it installed:
+#
+#   curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/main/install.sh | bash -s -- --uninstall
+#
+# Note: GitHub caches raw files for about 5 minutes. Just pushed a change and
+# want it immediately? Put the commit id in place of the branch name:
+#
+#   curl -fsSL https://raw.githubusercontent.com/simpledotorg/h360tk_demo/<commit-sha>/install.sh | bash
+#
+# Options (add after "bash -s --"):
+#   --dry-run       show every step without changing anything
+#   --uninstall     stop the toolkit and delete what was installed
+#   --dir <path>    install somewhere other than ~/h360tk_demo
+#   --ref <branch>  install a branch other than main
+#   --no-open       do not open the dashboard in the browser at the end
+#   -h, --help      full list
+#
+# ---------------------------------------------------------------------------
 # Supports: macOS 11+ (Intel and Apple Silicon), Ubuntu/Debian/Amazon Linux/RHEL.
 # Written for bash 3.2 so it runs on a stock macOS with no extra tools.
 #
@@ -24,6 +52,12 @@ READY_TIMEOUT=900
 GRAFANA_PORT=3000
 REQUIRED_PORTS="3000 5050 8080 8090 2022 2121"
 DASHBOARD_PATH="/d/heart360_showcase/hypertension-and-diabetes-program"
+# The only service built locally. It must end up amd64 like the published images,
+# otherwise "docker compose up" refuses to start it on an Apple Silicon Mac.
+SFTPGO_IMAGE="h360tk-sftpgo:local"
+SFTPGO_DOCKERFILE="Dockerfile.sftpgo"
+SFTPGO_INGEST_PATH="/scripts/ingest_file_h360tk.py"
+TARGET_PLATFORM="linux/amd64"
 
 # Filled in by detect_platform / size_vm
 PLATFORM=""; ARCH=""; APPLE_SILICON=0; TRANSLATED=0; MACOS_MAJOR=0; MACOS_VER=""; DISTRO=""
@@ -666,6 +700,35 @@ prepare_env() {
   fi
 }
 
+# Build sftpgo for amd64, never for the Mac's native arm64.
+# Any image left over from an earlier run is removed first: a stale arm64 image
+# would be reused and would then be rejected at startup.
+build_sftpgo() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ docker image rm -f %s%s\n' "$C_DIM" "$SFTPGO_IMAGE" "$C_RESET"
+    printf '      %s$ (cd %s && docker build --platform %s -t %s -f %s .)%s\n' \
+      "$C_DIM" "$INSTALL_DIR" "$TARGET_PLATFORM" "$SFTPGO_IMAGE" "$SFTPGO_DOCKERFILE" "$C_RESET"
+    return 0
+  fi
+  log "Removing any previous ${SFTPGO_IMAGE}"
+  docker image rm -f "$SFTPGO_IMAGE" >>"$LOG_FILE" 2>&1 || true
+  ( cd "$INSTALL_DIR" && run_live docker build \
+      --platform "$TARGET_PLATFORM" \
+      -t "$SFTPGO_IMAGE" \
+      -f "$SFTPGO_DOCKERFILE" \
+      --build-arg "INGEST_SCRIPT_PATH=${SFTPGO_INGEST_PATH}" \
+      . )
+}
+
+# Confirm the image we just built really is amd64 before trying to start it.
+sftpgo_is_amd64() {
+  local arch
+  if [ "$DRY_RUN" = "1" ]; then return 0; fi
+  arch="$(docker image inspect --format '{{.Architecture}}' "$SFTPGO_IMAGE" 2>/dev/null || echo unknown)"
+  log "sftpgo image architecture: ${arch}"
+  [ "$arch" = "amd64" ]
+}
+
 # ---------------------------------------------------------------- 5. start --
 start_stack() {
   # Every published image is amd64-only, so be explicit rather than letting Compose guess.
@@ -677,10 +740,12 @@ start_stack() {
   compose pull || warn "Some images failed to download; continuing"
   t1=$(date +%s); ok "Images downloaded in $(fmt_secs $((t1-t0)))"
 
-  info "Building the SFTP upload service (a few minutes)"
+  info "Building the SFTP upload service for ${TARGET_PLATFORM} (a few minutes)"
+  info "This is built on your Mac, so it must be forced to match the downloaded images"
   t0=$(date +%s)
-  compose build sftpgo || warn "sftpgo build failed - FTP upload may be unavailable"
-  t1=$(date +%s); ok "Build finished in $(fmt_secs $((t1-t0)))"
+  build_sftpgo || die "The SFTP upload service could not be built. See ${LOG_FILE}"
+  sftpgo_is_amd64 || die "The SFTP upload service was built for the wrong chip type. See ${LOG_FILE}"
+  t1=$(date +%s); ok "Build finished in $(fmt_secs $((t1-t0))) (${TARGET_PLATFORM})"
 
   info "Starting all 7 services"
   compose up -d || die "The toolkit could not start. See ${LOG_FILE}"
