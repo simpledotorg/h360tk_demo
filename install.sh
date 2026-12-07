@@ -415,6 +415,47 @@ start_colima() {
   fi
 }
 
+# Colima tells the docker CLI where to find it by creating a docker "context".
+# If Colima was already running BEFORE the docker CLI was installed, that never
+# happened, so docker talks to nothing even though the VM is up. Repair it here
+# rather than failing with a confusing message.
+connect_docker_to_colima() {
+  local sock
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '      %s$ docker context use colima%s\n' "$C_DIM" "$C_RESET"
+    return 0
+  fi
+  command -v colima >/dev/null 2>&1 || return 1
+  if docker_working; then return 0; fi
+
+  info "Colima is up but Docker cannot reach it yet - connecting them"
+  if docker context use colima >>"$LOG_FILE" 2>&1; then
+    if docker_working; then ok "Docker is connected to Colima"; return 0; fi
+  fi
+
+  info "Restarting Colima so it re-registers with Docker"
+  run_live colima restart || true
+  if docker_working; then ok "Docker is connected to Colima"; return 0; fi
+
+  # Last resort: point this run straight at Colima's socket.
+  sock="${HOME}/.colima/default/docker.sock"
+  if [ -S "$sock" ]; then
+    export DOCKER_HOST="unix://${sock}"
+    log "Falling back to DOCKER_HOST=${DOCKER_HOST}"
+    if docker_working; then ok "Docker is connected to Colima"; return 0; fi
+  fi
+  return 1
+}
+
+# Start Colima AND prove docker can actually talk to it. Starting is not enough:
+# that was the whole bug - "colima status" said yes while "docker info" said no.
+colima_runtime_ready() {
+  if ! start_colima; then return 1; fi
+  if [ "$DRY_RUN" = "1" ]; then return 0; fi
+  if docker_working; then return 0; fi
+  connect_docker_to_colima
+}
+
 # H360TK_DOCKER_APP exists so the test suite can point this elsewhere.
 DOCKER_APP="${H360TK_DOCKER_APP:-/Applications/Docker.app}"
 # H360TK_DMG_VOL exists only so the test suite can redirect the mounted volume.
@@ -564,14 +605,14 @@ try_colima_route() {
   ensure_rosetta
   brew_install_missing || { warn "Could not install Colima via Homebrew"; return 1; }
   docker compose version >/dev/null 2>&1 || link_compose_plugin
-  start_colima || { warn "Colima would not start"; return 1; }
+  colima_runtime_ready || { warn "Colima started but Docker could not connect to it"; return 1; }
   return 0
 }
 
 install_runtime_macos() {
   if [ "$APPLE_SILICON" = "1" ]; then
     info "Apple Silicon - setting up Colima (free, no licence needed)"
-    if try_colima_route; then
+    if try_colima_route && { [ "$DRY_RUN" = "1" ] || docker_working; }; then
       ok "Container runtime is running"
       return 0
     fi
@@ -617,9 +658,9 @@ ensure_runtime() {
       fi
     fi
     if [ "$APPLE_SILICON" = "1" ] && command -v colima >/dev/null 2>&1; then
-      info "Colima is installed but stopped - starting it"
-      start_colima
-      docker_working && { ok "Container runtime is running"; return 0; }
+      info "Colima is installed - starting it and checking Docker can reach it"
+      if colima_runtime_ready; then ok "Container runtime is running"; return 0; fi
+      warn "Colima is running but Docker could not connect to it"
     fi
     install_runtime_macos
   else
